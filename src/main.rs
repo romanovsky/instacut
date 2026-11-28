@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use chrono::{DateTime, Local};
 use clap::Parser;
 use serde_json::Value;
 use std::env;
@@ -7,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::SystemTime;
 use tempfile::TempDir;
+use uuid::Uuid;
 use walkdir::WalkDir;
 
 #[derive(Parser, Debug)]
@@ -39,7 +41,7 @@ struct Args {
     #[arg(long, default_value_t = false)]
     reproject_360: bool,
 
-    /// Target h264_videotoolbox bitrate
+    /// Target video bitrate
     #[arg(long, default_value = "45M")]
     bitrate: String,
 
@@ -156,8 +158,33 @@ fn parse_timeline_clips(project_path: &Path, min_gap_sec: f64) -> Result<Vec<Cli
     Ok(sources)
 }
 
+fn user_home() -> Option<PathBuf> {
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+fn studio_app_data_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if cfg!(target_os = "macos") {
+        if let Some(home) = user_home() {
+            dirs.push(home.join("Library").join("Application Support").join("Insta360"));
+        }
+    } else if cfg!(target_os = "windows") {
+        for var in ["LOCALAPPDATA", "APPDATA"] {
+            if let Some(base) = env::var_os(var).map(PathBuf::from) {
+                dirs.push(base.join("Insta360"));
+            }
+        }
+    } else if let Some(home) = user_home() {
+        dirs.push(home.join(".local").join("share").join("Insta360"));
+        dirs.push(home.join(".config").join("Insta360"));
+    }
+    dirs
+}
+
 fn studio_search_roots() -> Vec<PathBuf> {
-    let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
+    let Some(home) = user_home() else {
         return Vec::new();
     };
     let studio = home.join("Documents").join("Insta360").join("Studio");
@@ -234,24 +261,11 @@ fn list_recent_projects(limit: usize) -> Vec<StudioProject> {
 }
 
 fn format_local_time(time: SystemTime) -> String {
-    let Ok(duration) = time.duration_since(SystemTime::UNIX_EPOCH) else {
+    if time == SystemTime::UNIX_EPOCH {
         return "-".to_string();
-    };
-    let secs = duration.as_secs() as libc::time_t;
-    let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
-    let ok = unsafe { libc::localtime_r(&secs, tm.as_mut_ptr()) };
-    if ok.is_null() {
-        return secs.to_string();
     }
-    let tm = unsafe { tm.assume_init() };
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min
-    )
+    let dt: DateTime<Local> = time.into();
+    dt.format("%Y-%m-%d %H:%M").to_string()
 }
 
 fn print_recent_projects() {
@@ -273,11 +287,9 @@ fn print_recent_projects() {
 }
 
 fn find_project_file(media_path: &Path) -> Option<PathBuf> {
-    let home = env::var_os("HOME").map(PathBuf::from)?;
-    let mut roots = vec![
-        home.join("Documents").join("Insta360"),
-        home.join("Library").join("Application Support").join("Insta360"),
-    ];
+    let home = user_home()?;
+    let mut roots = vec![home.join("Documents").join("Insta360")];
+    roots.extend(studio_app_data_dirs());
     if let Some(parent) = media_path.parent() {
         roots.push(parent.to_path_buf());
     }
@@ -505,18 +517,7 @@ fn build_segments(
 }
 
 fn new_uuid_v4() -> String {
-    use std::io::Read;
-    let mut b = [0u8; 16];
-    if let Ok(mut f) = fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut b);
-    }
-    b[6] = (b[6] & 0x0f) | 0x40;
-    b[8] = (b[8] & 0x3f) | 0x80;
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
-    )
+    Uuid::new_v4().to_string()
 }
 
 /// Rewrites an Insta360 Studio `.insproj` timeline so only `[keyframe - pre, keyframe + post]`
@@ -658,30 +659,13 @@ fn cut_studio_project(
         bail!("No highlight keyframes found inside {}", project_path.display());
     }
 
-    let mut formatted_mtime: Option<String> = None;
+    let formatted_mtime = Local::now().format("%Y.%m.%d %H:%M:%S").to_string();
     if let Some(obj) = root.as_object_mut() {
         obj.insert("frames".into(), Value::from(max_timeline_frames));
         obj.insert("markTrimIn".into(), Value::from(0));
         obj.insert("markTrimEnd".into(), Value::from(max_timeline_frames));
         obj.insert("markTrimVisible".into(), Value::from(false));
-        if let Ok(dur) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
-            let secs = dur.as_secs() as libc::time_t;
-            let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
-            if !unsafe { libc::localtime_r(&secs, tm.as_mut_ptr()) }.is_null() {
-                let tm = unsafe { tm.assume_init() };
-                let ts = format!(
-                    "{:04}.{:02}.{:02} {:02}:{:02}:{:02}",
-                    tm.tm_year + 1900,
-                    tm.tm_mon + 1,
-                    tm.tm_mday,
-                    tm.tm_hour,
-                    tm.tm_min,
-                    tm.tm_sec
-                );
-                formatted_mtime = Some(ts.clone());
-                obj.insert("lastModifiedTime".into(), Value::String(ts));
-            }
-        }
+        obj.insert("lastModifiedTime".into(), Value::String(formatted_mtime.clone()));
     }
 
     if dest_path == project_path {
@@ -699,11 +683,7 @@ fn cut_studio_project(
 
     if dest_path == project_path {
         if let Some(proj_id) = root.get("id").and_then(Value::as_str) {
-            update_studio_project_index(
-                proj_id,
-                max_timeline_frames,
-                formatted_mtime.as_deref(),
-            )?;
+            update_studio_project_index(proj_id, max_timeline_frames, &formatted_mtime)?;
         }
     }
 
@@ -722,95 +702,182 @@ fn cut_studio_project(
 }
 
 /// Insta360 Studio caches each project's `frames` and `markTrimEnd` in
-/// `~/Library/Application Support/Insta360/Insta360 Studio/nle/pro.insproj`.
-/// Updating it prevents Studio from padding the exported video with black frames
-/// up to the old project duration.
+/// `nle/pro.insproj` under its app data directory. Updating it prevents Studio
+/// from padding the exported video with black frames up to the old project duration.
 fn update_studio_project_index(
     project_id: &str,
     frames: u64,
-    last_modified: Option<&str>,
+    last_modified: &str,
 ) -> Result<()> {
-    let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
-        return Ok(());
-    };
-    let index_path = home
-        .join("Library/Application Support/Insta360/Insta360 Studio/nle/pro.insproj");
-    if !index_path.is_file() {
-        return Ok(());
-    }
-    let raw = fs::read_to_string(&index_path)
-        .with_context(|| format!("Failed to read {}", index_path.display()))?;
-    let mut index: Value = serde_json::from_str(&raw)
-        .with_context(|| format!("Invalid JSON in {}", index_path.display()))?;
-    let Some(projects) = index.get_mut("projects").and_then(Value::as_array_mut) else {
-        return Ok(());
-    };
-    let mut updated = false;
-    for proj in projects {
-        if proj.get("id").and_then(Value::as_str) == Some(project_id) {
-            if let Some(obj) = proj.as_object_mut() {
-                obj.insert("frames".into(), Value::from(frames));
-                obj.insert("markTrimIn".into(), Value::from(0));
-                obj.insert("markTrimEnd".into(), Value::from(frames));
-                obj.insert("markTrimVisible".into(), Value::from(false));
-                if let Some(ts) = last_modified {
-                    obj.insert("lastModifiedTime".into(), Value::String(ts.to_string()));
+    for base in studio_app_data_dirs() {
+        let index_path = base.join("Insta360 Studio").join("nle").join("pro.insproj");
+        if !index_path.is_file() {
+            continue;
+        }
+        let raw = fs::read_to_string(&index_path)
+            .with_context(|| format!("Failed to read {}", index_path.display()))?;
+        let mut index: Value = serde_json::from_str(&raw)
+            .with_context(|| format!("Invalid JSON in {}", index_path.display()))?;
+        let Some(projects) = index.get_mut("projects").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let mut updated = false;
+        for proj in projects {
+            if proj.get("id").and_then(Value::as_str) == Some(project_id) {
+                if let Some(obj) = proj.as_object_mut() {
+                    obj.insert("frames".into(), Value::from(frames));
+                    obj.insert("markTrimIn".into(), Value::from(0));
+                    obj.insert("markTrimEnd".into(), Value::from(frames));
+                    obj.insert("markTrimVisible".into(), Value::from(false));
+                    obj.insert(
+                        "lastModifiedTime".into(),
+                        Value::String(last_modified.to_string()),
+                    );
+                    updated = true;
                 }
-                updated = true;
             }
         }
-    }
-    if updated {
-        fs::write(&index_path, serde_json::to_string_pretty(&index)?)
-            .with_context(|| format!("Failed to write {}", index_path.display()))?;
+        if updated {
+            fs::write(&index_path, serde_json::to_string_pretty(&index)?)
+                .with_context(|| format!("Failed to write {}", index_path.display()))?;
+        }
     }
     Ok(())
 }
 
-const STUDIO_BUNDLE_ID: &str = "com.insta360.studio";
-const STUDIO_PROCESS: &str = "studio-main";
+#[cfg(target_os = "macos")]
+mod studio_app {
+    use super::*;
 
-fn is_studio_running() -> bool {
-    Command::new("pgrep")
-        .args(["-x", STUDIO_PROCESS])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map_or(false, |s| s.success())
+    const STUDIO_BUNDLE_ID: &str = "com.insta360.studio";
+    const STUDIO_PROCESS: &str = "studio-main";
+
+    fn is_running() -> bool {
+        Command::new("pgrep")
+            .args(["-x", STUDIO_PROCESS])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_or(false, |s| s.success())
+    }
+
+    pub fn quit_if_running() -> Result<bool> {
+        if !is_running() {
+            return Ok(false);
+        }
+        println!("Closing Insta360 Studio...");
+        let _ = Command::new("osascript")
+            .args([
+                "-e",
+                &format!("tell application id \"{}\" to quit", STUDIO_BUNDLE_ID),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        for _ in 0..60 {
+            if !is_running() {
+                return Ok(true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        bail!("Insta360 Studio did not quit in time; please close it manually and retry.");
+    }
+
+    pub fn open() -> Result<()> {
+        println!("Opening Insta360 Studio...");
+        let status = Command::new("open")
+            .args(["-b", STUDIO_BUNDLE_ID])
+            .status()
+            .context("Failed to launch Insta360 Studio")?;
+        if !status.success() {
+            bail!("Failed to launch Insta360 Studio (bundle {})", STUDIO_BUNDLE_ID);
+        }
+        Ok(())
+    }
 }
 
-/// Gracefully quits Insta360 Studio if running so it flushes any open project
-/// state before we rewrite the `.insproj` on disk. Returns `true` if it was running.
-fn quit_studio_if_running() -> Result<bool> {
-    if !is_studio_running() {
-        return Ok(false);
-    }
-    println!("Closing Insta360 Studio...");
-    let _ = Command::new("osascript")
-        .args(["-e", &format!("tell application id \"{}\" to quit", STUDIO_BUNDLE_ID)])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+#[cfg(target_os = "windows")]
+mod studio_app {
+    use super::*;
 
-    for _ in 0..60 {
-        if !is_studio_running() {
-            return Ok(true);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(150));
+    const STUDIO_EXE: &str = "Insta360 Studio.exe";
+
+    fn is_running() -> bool {
+        Command::new("tasklist")
+            .args(["/FI", &format!("IMAGENAME eq {}", STUDIO_EXE), "/NH"])
+            .output()
+            .map_or(false, |o| {
+                String::from_utf8_lossy(&o.stdout).contains(STUDIO_EXE)
+            })
     }
-    bail!("Insta360 Studio did not quit in time; please close it manually and retry.");
+
+    pub fn quit_if_running() -> Result<bool> {
+        if !is_running() {
+            return Ok(false);
+        }
+        println!("Closing Insta360 Studio...");
+        let _ = Command::new("taskkill")
+            .args(["/IM", STUDIO_EXE])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        for _ in 0..60 {
+            if !is_running() {
+                return Ok(true);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        bail!("Insta360 Studio did not quit in time; please close it manually and retry.");
+    }
+
+    pub fn open() -> Result<()> {
+        println!("Opening Insta360 Studio...");
+        let mut candidates = vec![
+            PathBuf::from(r"C:\Program Files\Insta360 Studio\Insta360 Studio.exe"),
+            PathBuf::from(r"C:\Program Files (x86)\Insta360 Studio\Insta360 Studio.exe"),
+        ];
+        if let Some(local) = env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            candidates.push(local.join("Programs").join("Insta360 Studio").join(STUDIO_EXE));
+        }
+        if let Some(exe) = candidates.into_iter().find(|p| p.is_file()) {
+            Command::new(exe)
+                .spawn()
+                .context("Failed to launch Insta360 Studio")?;
+            return Ok(());
+        }
+        let status = Command::new("cmd")
+            .args(["/C", "start", "", "Insta360 Studio"])
+            .status()
+            .context("Failed to launch Insta360 Studio")?;
+        if !status.success() {
+            bail!("Could not find or launch Insta360 Studio");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+mod studio_app {
+    use super::*;
+
+    pub fn quit_if_running() -> Result<bool> {
+        Ok(false)
+    }
+
+    pub fn open() -> Result<()> {
+        println!("Insta360 Studio auto-launch is only supported on macOS and Windows.");
+        Ok(())
+    }
+}
+
+fn quit_studio_if_running() -> Result<bool> {
+    studio_app::quit_if_running()
 }
 
 fn open_studio() -> Result<()> {
-    println!("Opening Insta360 Studio...");
-    let status = Command::new("open")
-        .args(["-b", STUDIO_BUNDLE_ID])
-        .status()
-        .context("Failed to launch Insta360 Studio")?;
-    if !status.success() {
-        bail!("Failed to launch Insta360 Studio (bundle {})", STUDIO_BUNDLE_ID);
-    }
-    Ok(())
+    studio_app::open()
 }
 
 fn cut_and_stitch(
@@ -890,9 +957,14 @@ fn cut_and_stitch(
             cmd.args(["-vf", &format!("v360=input=e:{view}")]);
         }
 
+        let v_codec = if cfg!(target_os = "macos") {
+            "h264_videotoolbox"
+        } else {
+            "libx264"
+        };
         cmd.args([
             "-c:v",
-            "h264_videotoolbox",
+            v_codec,
             "-b:v",
             bitrate,
             "-c:a",

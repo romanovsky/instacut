@@ -1,0 +1,90 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Instacut.app and CLI
+        run: ./build.sh
+      - name: Package .pkg installer
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ -n "${{ inputs.tag }}" ]; then VERSION="${{ inputs.tag }}"; VERSION="${VERSION#v}"; fi
+          mkdir -p pkg_root/Applications pkg_root/usr/local/bin
+          cp -R Instacut.app pkg_root/Applications/
+          cp target/release/instacut pkg_root/usr/local/bin/instacut
+          pkgbuild --root pkg_root \
+            --identifier com.local.instacut \
+            --version "$VERSION" \
+            --install-location / \
+            instacut-macos-arm64.pkg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: instacut-macos-arm64.pkg
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build CLI
+        run: cargo build --release --locked
+      - name: Package .zip
+        run: |
+          mkdir -p dist
+          cp target/release/instacut README.md dist/
+          (cd dist && zip -r ../instacut-linux-x86_64.zip .)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: instacut-linux-x86_64.zip
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build CLI
+        run: cargo build --release --locked
+      - name: Package .zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/instacut.exe, README.md dist/
+          Compress-Archive -Path dist/* -DestinationPath instacut-windows-x86_64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: instacut-windows-x86_64.zip
+
+  publish:
+    needs: [build-macos, build-linux, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: artifacts/*
