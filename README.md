@@ -1,87 +1,75 @@
 # instacut
 
-instacut turns Insta360 Studio highlights into one MP4. You mark highlights and set camera angles in Insta360 Studio (X4 / X5). instacut reads those marks and angles, cuts a short clip around each highlight (1 second before and 1 second after by default), and stitches the clips into a single `.mp4`.
+instacut turns Insta360 Studio highlight keyframes into a tight highlight reel. You mark highlights and set camera angles in Insta360 Studio (X4 / X5), and instacut either:
 
-It has a command-line interface and a small macOS app.
+1. **Cuts the Studio project in-place (`--cut-project`)** — trims the `.insproj` timeline down to `[keyframe - pre, keyframe + post]` windows (preserving Studio's FlowState stabilization, lens stitching, and reframed camera angles), then reopens Studio so you can export the final video directly.
+2. **Cuts and stitches with ffmpeg** — extracts highlight windows from an exported `.mp4` (optionally with `--reproject-360` for 360° MP4s) and stitches them using `h264_videotoolbox`.
 
-## Workflow
+It has a command-line interface and a macOS SwiftUI app (`Instacut.app`).
 
-1. In Insta360 Studio, open footage from an X4 or X5, mark highlights, and set the camera angle for each mark. Studio stores this in a project file (`.insprj` or `.insproj`).
-2. Export the video from Studio as `.mp4`, or point instacut at the original `.insv`.
-3. Run instacut. It finds the matching project, reads highlight timestamps and angles (yaw, pitch, roll, field of view), cuts each window, and concatenates the pieces.
+## Recommended Workflow (Cut Studio Project)
 
-Overlapping windows are merged. Highlights closer than 0.5 seconds are treated as one mark. The default output path is `<video>_highlights.mp4` next to the input.
-
-If you omit `--project`, instacut searches for a project whose contents mention the video file name:
-
-- `~/Documents/Insta360`
-- `~/Library/Application Support/Insta360`
-- the directory that contains the video
-
-When several projects match, the most recently modified one is used.
+1. In Insta360 Studio, create a timeline project, mark keyframes at your highlight moments, and frame the camera angle for each mark.
+2. Run `instacut --cut-project --open-studio --project <path/to/project.insproj>` (or pick the project in `Instacut.app` and click **Cut Studio Project**).
+3. instacut:
+   - Gracefully closes Insta360 Studio if it's running so any recent edits are flushed to disk.
+   - Saves a one-time `.insproj.bak` backup of the original timeline.
+   - Splits and trims each clip around its keyframes (`--pre` / `--post`, merging overlaps) across multi-clip timelines.
+   - Updates `frames`, `markTrimEnd`, and `lastModifiedTime` in both the `.insproj` and Studio's `nle/pro.insproj` index so the exported duration matches the cut timeline.
+   - Reopens Insta360 Studio with the updated project at the top of the **Project** tab.
+4. Open the project in Studio and export.
 
 ## CLI
 
 ```bash
-instacut video.mp4
-instacut video.mp4 --project ~/Documents/Insta360/clip.insprj
-instacut video.insv --pre 1 --post 1 --output highlights.mp4
-instacut video.mp4 --inspect
-instacut video.mp4 --reproject-360
+# List the 10 most recent Insta360 Studio projects
 instacut --list-projects
+
+# Inspect keyframes detected in a project (video is resolved from the project)
+instacut --inspect --project ~/Documents/Insta360/Studio/TimelineProject/MyTrip/<id>.insproj
+
+# Cut a Studio timeline project in-place and reopen Studio
+instacut --cut-project --open-studio --project ~/Documents/Insta360/Studio/TimelineProject/MyTrip/<id>.insproj
+
+# Cut and stitch an exported MP4 directly with ffmpeg
+instacut video.mp4 --pre 1 --post 1 --output highlights.mp4
+instacut video.mp4 --reproject-360
 ```
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `video` | required | Input `.mp4` (exported from Studio) or `.insv` |
-| `-p`, `--project` | auto-detect | Path to the `.insprj` or `.insproj` file |
-| `-o`, `--output` | `<video>_highlights.mp4` | Output `.mp4` |
+| `video` | from `--project` | Input `.mp4` or `.insv` (optional when `--project` is passed) |
+| `-p`, `--project` | auto-detect | Path to `.insprj` or `.insproj` file |
+| `-o`, `--output` | `<video>_highlights.mp4` | Output `.mp4` (or `.insproj` to write a separate project copy) |
 | `--pre` | `1.0` | Seconds to keep before each highlight |
 | `--post` | `1.0` | Seconds to keep after each highlight |
-| `--reproject-360` | off | Reproject each clip to a flat view with ffmpeg `v360`, using the keyframe yaw, pitch, roll, and field of view (1920×1080) |
-| `--bitrate` | `45M` | Video bitrate for the `h264_videotoolbox` encoder |
-| `--inspect` | off | Print parsed keyframes and exit without cutting |
-| `--list-projects` | off | Print the 10 most recently modified Studio projects and exit. No video argument. Each line is `index`, local modified time, name, and path, separated by tabs |
+| `--cut-project` | off | Rewrite the `.insproj` timeline in-place with highlight cuts |
+| `--open-studio` | off | Launch Insta360 Studio after cutting |
+| `--reproject-360` | off | Reproject 360° equirectangular `.mp4` clips to 1920×1080 flat view using keyframe angles |
+| `--bitrate` | `45M` | Video bitrate for `h264_videotoolbox` |
+| `--inspect` | off | Print parsed keyframes and exit |
+| `--list-projects` | off | Print the 10 most recently modified Studio projects and exit |
 
-Each segment is encoded with VideoToolbox (`h264_videotoolbox`) and AAC audio, then copied together with ffmpeg’s concat demuxer.
+## macOS App
 
-## macOS app
+`Instacut.app` wraps the CLI in a SwiftUI window:
 
-`Instacut.app` is a SwiftUI window around the same CLI. On launch it lists the 10 most recently modified Studio projects (timeline projects by folder name, and per-clip `.insprj` files). Choose one to use it as the project file. Choose a video, optionally override the project file, set the before/after lengths, and toggle v360 reprojection. Choosing a video lists the detected highlights. **Export Stitched MP4** writes the output file and reveals it in Finder.
+- Lists your 10 most recently modified Studio projects on launch.
+- Selecting a project automatically resolves its video(s) and lists detected keyframes.
+- Adjust **Before** / **After** durations, then click **Cut Studio Project** (updates the `.insproj` and reopens Insta360 Studio) or **Export Stitched MP4** (renders directly via ffmpeg).
 
 ## Dependencies
 
 Runtime:
+- **ffmpeg** / **ffprobe** (needed for MP4 cutting/stitching; `brew install ffmpeg`).
 
-- **ffmpeg** (includes `ffprobe`), on `PATH`. The app looks in `/opt/homebrew/bin` and `/usr/local/bin`. Install with Homebrew:
-
-  ```bash
-  brew install ffmpeg
-  ```
-
-  Export uses the `h264_videotoolbox` encoder. `--reproject-360` also needs ffmpeg’s `v360` filter. Both are in the Homebrew ffmpeg build on macOS.
-
-Build (macOS 13 or later):
-
-- **Rust** and Cargo, to build the `instacut` CLI
-- **Swift** (`swiftc`), from the Xcode Command Line Tools, to build the app UI
-
-  ```bash
-  xcode-select --install
-  ```
-
-Rust crates (pulled in by Cargo): `clap`, `serde_json`, `anyhow`, `walkdir`, `tempfile`.
+Build (macOS 13+):
+- **Rust** & Cargo (`cargo`)
+- **Swift** (`swiftc`) via Xcode Command Line Tools (`xcode-select --install`)
 
 ## Build
 
 ```bash
 ./build.sh
 open Instacut.app
-```
-
-`build.sh` compiles the release CLI, compiles `InstacutApp.swift`, and packs both binaries into `Instacut.app`. To build only the CLI:
-
-```bash
-cargo build --release
-./target/release/instacut --help
 ```
