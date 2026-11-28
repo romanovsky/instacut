@@ -1,0 +1,7 @@
+target/
+Instacut.app/
+*.mp4
+*.insv
+*.insproj
+*.bak
+.DS_Store
