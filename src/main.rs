@@ -658,6 +658,7 @@ fn cut_studio_project(
         bail!("No highlight keyframes found inside {}", project_path.display());
     }
 
+    let mut formatted_mtime: Option<String> = None;
     if let Some(obj) = root.as_object_mut() {
         obj.insert("frames".into(), Value::from(max_timeline_frames));
         obj.insert("markTrimIn".into(), Value::from(0));
@@ -668,18 +669,17 @@ fn cut_studio_project(
             let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
             if !unsafe { libc::localtime_r(&secs, tm.as_mut_ptr()) }.is_null() {
                 let tm = unsafe { tm.assume_init() };
-                obj.insert(
-                    "lastModifiedTime".into(),
-                    Value::String(format!(
-                        "{:04}.{:02}.{:02} {:02}:{:02}:{:02}",
-                        tm.tm_year + 1900,
-                        tm.tm_mon + 1,
-                        tm.tm_mday,
-                        tm.tm_hour,
-                        tm.tm_min,
-                        tm.tm_sec
-                    )),
+                let ts = format!(
+                    "{:04}.{:02}.{:02} {:02}:{:02}:{:02}",
+                    tm.tm_year + 1900,
+                    tm.tm_mon + 1,
+                    tm.tm_mday,
+                    tm.tm_hour,
+                    tm.tm_min,
+                    tm.tm_sec
                 );
+                formatted_mtime = Some(ts.clone());
+                obj.insert("lastModifiedTime".into(), Value::String(ts));
             }
         }
     }
@@ -697,6 +697,16 @@ fn cut_studio_project(
     fs::write(dest_path, formatted)
         .with_context(|| format!("Failed to write updated project {}", dest_path.display()))?;
 
+    if dest_path == project_path {
+        if let Some(proj_id) = root.get("id").and_then(Value::as_str) {
+            update_studio_project_index(
+                proj_id,
+                max_timeline_frames,
+                formatted_mtime.as_deref(),
+            )?;
+        }
+    }
+
     println!(
         "Updated Studio project ({} segments from {} clips, {:.2}s / {} frames) -> {}",
         total_segments,
@@ -707,6 +717,52 @@ fn cut_studio_project(
     );
     for line in summary_lines {
         println!("{}", line);
+    }
+    Ok(())
+}
+
+/// Insta360 Studio caches each project's `frames` and `markTrimEnd` in
+/// `~/Library/Application Support/Insta360/Insta360 Studio/nle/pro.insproj`.
+/// Updating it prevents Studio from padding the exported video with black frames
+/// up to the old project duration.
+fn update_studio_project_index(
+    project_id: &str,
+    frames: u64,
+    last_modified: Option<&str>,
+) -> Result<()> {
+    let Some(home) = env::var_os("HOME").map(PathBuf::from) else {
+        return Ok(());
+    };
+    let index_path = home
+        .join("Library/Application Support/Insta360/Insta360 Studio/nle/pro.insproj");
+    if !index_path.is_file() {
+        return Ok(());
+    }
+    let raw = fs::read_to_string(&index_path)
+        .with_context(|| format!("Failed to read {}", index_path.display()))?;
+    let mut index: Value = serde_json::from_str(&raw)
+        .with_context(|| format!("Invalid JSON in {}", index_path.display()))?;
+    let Some(projects) = index.get_mut("projects").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    let mut updated = false;
+    for proj in projects {
+        if proj.get("id").and_then(Value::as_str) == Some(project_id) {
+            if let Some(obj) = proj.as_object_mut() {
+                obj.insert("frames".into(), Value::from(frames));
+                obj.insert("markTrimIn".into(), Value::from(0));
+                obj.insert("markTrimEnd".into(), Value::from(frames));
+                obj.insert("markTrimVisible".into(), Value::from(false));
+                if let Some(ts) = last_modified {
+                    obj.insert("lastModifiedTime".into(), Value::String(ts.to_string()));
+                }
+                updated = true;
+            }
+        }
+    }
+    if updated {
+        fs::write(&index_path, serde_json::to_string_pretty(&index)?)
+            .with_context(|| format!("Failed to write {}", index_path.display()))?;
     }
     Ok(())
 }
